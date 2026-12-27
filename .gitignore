@@ -1,6 +1,8 @@
 bin/
 obj/
 artifacts/
+TestResults/
+.coverage/
 .env
 .env.*
 !.env.example

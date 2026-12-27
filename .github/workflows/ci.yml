@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download source snapshot
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" -o source.tar.gz
+          tar -xzf source.tar.gz --strip-components=1
+          rm -f source.tar.gz
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet restore
+      - run: dotnet build --no-restore
+      - run: dotnet test --no-restore
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Scan source for credential-like values
+        shell: bash
+        run: |
+          if rg -n -i '(sk-[a-z0-9]{16,}|AIza[0-9A-Za-z_-]{30,}|gh[pousr]_[A-Za-z0-9]{30,}|-----BEGIN (RSA |EC )?PRIVATE KEY-----)' --glob '!obj/**' --glob '!bin/**' --glob '!**/project.assets.json' .; then
+            echo "Credential-like value found" >&2
+            exit 1
+          fi
+
+  aot-smoke:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+          - os: windows-latest
+            rid: win-x64
+          - os: macos-latest
+            rid: osx-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Download source snapshot
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" -o source.tar.gz
+          tar -xzf source.tar.gz --strip-components=1
+          rm -f source.tar.gz
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet publish zen-harness.csproj -c Release -r ${{ matrix.rid }} -o publish
+      - name: Missing config smoke test (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          set +e
+          output=$(env -u AI_BASE_URL -u AI_API_KEY ./publish/Zen-Harness 2>&1)
+          code=$?
+          set -e
+          test "$code" -eq 1
+          echo "$output" | grep -q 'Set AI_BASE_URL and AI_API_KEY'
+          ! echo "$output" | grep -qE 'gpt-|api\.openai\.com|sk-'
+      - name: Missing config smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:AI_BASE_URL = $null
+          $env:AI_API_KEY = $null
+          $output = & .\publish\Zen-Harness.exe 2>&1
+          if ($LASTEXITCODE -ne 1) { throw "Expected exit 1" }
+          if (($output -join "`n") -notmatch 'Set AI_BASE_URL and AI_API_KEY') { throw "Expected config error" }

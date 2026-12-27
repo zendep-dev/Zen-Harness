@@ -1,0 +1,134 @@
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace ZenHarness;
+
+internal sealed class OpenAiCompatibleClient(HttpClient http, Uri baseUri)
+{
+    public async Task<List<string>> ListModelsAsync()
+    {
+        using var response = await http.GetAsync(BuildEndpoint("models"));
+        response.EnsureSuccessStatusCode();
+        using var json = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+        return json.RootElement.GetProperty("data").EnumerateArray()
+            .Select(x => x.TryGetProperty("id", out var id) ? id.GetString() : null)
+            .Where(x => !string.IsNullOrWhiteSpace(x)).Cast<string>().ToList();
+    }
+
+    public async Task<string> CompleteTextAsync(string model, List<ChatMessage> messages)
+    {
+        var response = await StreamAsync(model, messages, [], _ => { }, CancellationToken.None);
+        return response.Text;
+    }
+
+    public async Task<ProviderResult> StreamAsync(string model, List<ChatMessage> messages,
+        IReadOnlyList<ToolDefinition> tools, Action<string> onText, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, BuildEndpoint("chat/completions"));
+        var payload = new ChatRequest(model, messages, tools.Count > 0, tools.Count > 0 ? tools : null, tools.Count > 0 ? new ToolChoice() : null);
+        request.Content = JsonContent.Create(payload, HarnessJsonContext.Default.ChatRequest);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(60));
+        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+            throw new HttpRequestException($"HTTP {(int)response.StatusCode}: {Limit(body, 500)}");
+        }
+
+        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        var text = new StringBuilder();
+        var calls = new SortedDictionary<int, ToolCallBuffer>();
+        var data = new StringBuilder();
+        var totalBytes = 0;
+        timeout.CancelAfter(TimeSpan.FromMinutes(2));
+        while (await reader.ReadLineAsync(timeout.Token) is { } line)
+        {
+            timeout.CancelAfter(TimeSpan.FromMinutes(2));
+            totalBytes += Encoding.UTF8.GetByteCount(line) + 1;
+            if (totalBytes > 8 * 1024 * 1024) throw new JsonException("Streaming response exceeds 8 MiB.");
+            if (line.Length == 0)
+            {
+                if (data.Length > 0 && !ProcessEvent(data.ToString(), text, calls, onText)) break;
+                data.Clear();
+                continue;
+            }
+            if (line.StartsWith(':')) continue;
+            if (line.StartsWith("event:", StringComparison.Ordinal)) continue;
+            if (line.StartsWith("data:", StringComparison.Ordinal))
+            {
+                if (data.Length > 0) data.Append('\n');
+                data.Append(line[5..].TrimStart());
+            }
+        }
+        if (data.Length > 0) ProcessEvent(data.ToString(), text, calls, onText);
+        return new(text.ToString(), calls.Values.Select(x => x.Build()).Where(x => x is not null).Cast<ToolCall>().ToList());
+    }
+
+    private static bool ProcessEvent(string raw, StringBuilder text, SortedDictionary<int, ToolCallBuffer> calls, Action<string> onText)
+    {
+        if (raw == "[DONE]") return false;
+        using var json = JsonDocument.Parse(raw);
+        if (!json.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0) return true;
+        var delta = choices[0].GetProperty("delta");
+        if (delta.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String)
+        {
+            var chunk = content.GetString() ?? "";
+            text.Append(chunk);
+            onText(chunk);
+        }
+        if (delta.TryGetProperty("tool_calls", out var toolCalls))
+        {
+            foreach (var item in toolCalls.EnumerateArray())
+            {
+                var index = item.GetProperty("index").GetInt32();
+                if (!calls.TryGetValue(index, out var buffer)) calls[index] = buffer = new();
+                if (item.TryGetProperty("id", out var id)) buffer.Id.Append(id.GetString());
+                if (item.TryGetProperty("function", out var function))
+                {
+                    if (function.TryGetProperty("name", out var name)) buffer.Name.Append(name.GetString());
+                    if (function.TryGetProperty("arguments", out var args)) buffer.Arguments.Append(args.GetString());
+                }
+            }
+        }
+        return true;
+    }
+
+    private Uri BuildEndpoint(string path)
+    {
+        var root = baseUri.AbsoluteUri.TrimEnd('/');
+        if (!root.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)) root += "/v1";
+        return new Uri($"{root}/{path}");
+    }
+    private static string Limit(string value, int max) => value.Length <= max ? value : value[..max] + "...";
+
+    private sealed class ToolCallBuffer
+    {
+        public StringBuilder Id { get; } = new();
+        public StringBuilder Name { get; } = new();
+        public StringBuilder Arguments { get; } = new();
+        public ToolCall? Build()
+        {
+            if (Id.Length == 0 || Name.Length == 0) return null;
+            if (Arguments.Length > 64 * 1024) throw new JsonException("Tool arguments exceed 64 KiB.");
+            using var _ = JsonDocument.Parse(Arguments.Length == 0 ? "{}" : Arguments.ToString(), new JsonDocumentOptions { MaxDepth = 32 });
+            return new() { Id = Id.ToString(), Function = new() { Name = Name.ToString(), Arguments = Arguments.ToString() } };
+        }
+    }
+}
+
+internal sealed record ProviderResult(string Text, List<ToolCall> ToolCalls);
+internal sealed record ChatRequest(
+    [property: JsonPropertyName("model")] string model,
+    [property: JsonPropertyName("messages")] List<ChatMessage> messages,
+    [property: JsonPropertyName("stream")] bool stream,
+    [property: JsonPropertyName("tools")] IReadOnlyList<ToolDefinition>? tools,
+    [property: JsonPropertyName("tool_choice")] ToolChoice? tool_choice);
+internal sealed class ToolChoice
+{
+    [JsonPropertyName("type")]
+    public string type { get; set; } = "auto";
+}

@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+jobs:
+  publish:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: win-x64
+            os: windows-latest
+          - rid: linux-x64
+            os: ubuntu-latest
+          - rid: linux-arm64
+            os: ubuntu-24.04-arm
+          - rid: osx-x64
+            os: macos-15-intel
+          - rid: osx-arm64
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Download source snapshot
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" -o source.tar.gz
+          tar -xzf source.tar.gz --strip-components=1
+          rm -f source.tar.gz
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Validate version
+        shell: bash
+        run: test "${GITHUB_REF_NAME#v}" = "$(dotnet msbuild zen-harness.csproj -getProperty:Version)"
+      - run: dotnet test -c Release
+      - run: dotnet publish zen-harness.csproj -c Release -r ${{ matrix.rid }} -o publish
+      - name: Smoke test
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set +e
+          output=$(env -u AI_BASE_URL -u AI_API_KEY ./publish/Zen-Harness 2>&1)
+          code=$?
+          set -e
+          test "$code" -eq 1
+          echo "$output" | grep -q 'Set AI_BASE_URL and AI_API_KEY'
+      - name: Windows smoke test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path .\publish\Zen-Harness.exe)) { throw "Native executable was not published" }
+          cmd /c .\publish\Zen-Harness.exe > windows-smoke.txt 2>&1
+          if ($LASTEXITCODE -ne 1) { throw "Expected exit 1, got $LASTEXITCODE" }
+          if ((Get-Content windows-smoke.txt -Raw) -notmatch 'Set AI_BASE_URL and AI_API_KEY') { throw "Expected config error" }
+      - name: Package Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          rid="${{ matrix.rid }}"
+          case "$rid" in osx-*) rid="macos-${rid#osx-}" ;; esac
+          name="zen-harness-${GITHUB_REF_NAME}-${rid}"
+          cp publish/Zen-Harness publish/zen
+          cp README.md LICENSE publish/
+          tar -czf "$name.tar.gz" -C publish Zen-Harness zen README.md LICENSE
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Copy-Item publish/Zen-Harness.exe publish/zen.exe
+          Copy-Item README.md,LICENSE publish/
+          $name = "zen-harness-$env:GITHUB_REF_NAME-win-x64"
+          tar -czf "$name.tar.gz" -C publish Zen-Harness.exe zen.exe README.md LICENSE
+          (Get-FileHash "$name.tar.gz" -Algorithm SHA256).Hash.ToLower() + "  $name.tar.gz" | Set-Content "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.rid }}
+          path: |
+            zen-harness-*.tar.gz
+            *.sha256
+
+  release:
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*
+
+  docker:
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download source snapshot
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" -o source.tar.gz
+          tar -xzf source.tar.gz --strip-components=1
+          rm -f source.tar.gz
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/zen-harness:${{ github.ref_name }}
+          provenance: true
+          sbom: true

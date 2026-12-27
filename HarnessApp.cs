@@ -1,0 +1,252 @@
+using System.Text;
+
+namespace ZenHarness;
+
+internal static class HarnessApp
+{
+    public static async Task<int> RunAsync(string[] args)
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        var config = AppConfig.Load();
+        if (config.BaseUrl is null || config.ApiKey is null)
+        {
+            Console.Error.WriteLine("Set AI_BASE_URL and AI_API_KEY in the environment.");
+            return 1;
+        }
+        if (!Uri.TryCreate(config.BaseUrl, UriKind.Absolute, out var endpoint) || !IsSafeEndpoint(endpoint))
+        {
+            Console.Error.WriteLine("AI_BASE_URL must be HTTPS (HTTP is limited to loopback) and cannot contain credentials, query, or fragment.");
+            return 1;
+        }
+
+        var sessions = new SessionStore();
+        var session = args.Length == 2 && args[0] == "-continue"
+            ? sessions.Load(args[1])
+            : ChatSession.Create(config.Model);
+        if (session is null)
+        {
+            Console.Error.WriteLine("Session not found or invalid.");
+            return 1;
+        }
+        if (session.Workspace != Path.GetFullPath(Environment.CurrentDirectory))
+        {
+            Console.Error.WriteLine("This session is bound to a different workspace.");
+            return 1;
+        }
+        sessions.Save(session);
+
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+        http.DefaultRequestHeaders.Authorization = new("Bearer", config.ApiKey);
+        var provider = new OpenAiCompatibleClient(http, endpoint);
+        var approvals = new ApprovalPolicy();
+        if (approvals.AlwaysAllow)
+            Console.WriteLine("\u001b[33mWARNING: persistent no-confirmation mode is ON for this workspace. Model-generated commands and writes can run without asking. Use /trust off to disable.\u001b[0m");
+        var tools = new ToolRegistry(new ToolContext(Environment.CurrentDirectory, approvals));
+        var agent = new AgentLoop(provider, tools, sessions);
+        RenderHeader(session.Model, session.Id, config);
+
+        while (true)
+        {
+            Console.Write("\u001b[38;2;111;171;235m❯\u001b[0m ");
+            var input = Console.ReadLine();
+            if (input is null || input.Trim() is "/exit" or "/quit") break;
+            if (string.IsNullOrWhiteSpace(input)) continue;
+            if (await HandleCommand(input.Trim(), session, sessions, provider, approvals, config)) continue;
+
+            session.Messages.Add(ChatMessage.User(input));
+            sessions.Save(session);
+            try
+            {
+                await agent.RespondAsync(session, Console.Out, CancellationToken.None);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException or System.Text.Json.JsonException or TaskCanceledException)
+            {
+                Console.WriteLine($"\n\u001b[31mRequest failed: {Redact(ex.Message, config)}\u001b[0m");
+            }
+            sessions.Save(session);
+        }
+
+        Console.WriteLine($"\nResume this chat with: zen-harness -continue {session.Id}");
+        return 0;
+    }
+
+    private static async Task<bool> HandleCommand(string input, ChatSession session, SessionStore sessions,
+        OpenAiCompatibleClient provider, ApprovalPolicy approvals, AppConfig config)
+    {
+        if (input == "/model list")
+        {
+            foreach (var model in await provider.ListModelsAsync()) Console.WriteLine(model);
+            return true;
+        }
+        if (input.StartsWith("/model ", StringComparison.Ordinal))
+        {
+            session.Model = input[7..].Trim();
+            sessions.Save(session);
+            Console.WriteLine($"Model set to {session.Model}");
+            return true;
+        }
+        if (input == "/session")
+        {
+            Console.WriteLine($"Session {session.Id} | {session.Messages.Count} messages | model {session.Model}");
+            return true;
+        }
+        if (input == "/compact")
+        {
+            await CompactAsync(session, provider);
+            sessions.Save(session);
+            return true;
+        }
+        if (input == "/trust on")
+        {
+            Console.WriteLine("WARNING: this permanently disables tool confirmations for this OS user. Model-generated shell commands and file writes can run without asking. Type TRUST to continue:");
+            if (Console.ReadLine() == "TRUST")
+            {
+                approvals.SetAlwaysAllow(true);
+                Console.WriteLine("Persistent no-confirmation mode enabled. Use /trust off to restore confirmations.");
+            }
+            else Console.WriteLine("No changes made.");
+            return true;
+        }
+        if (input == "/trust off")
+        {
+            approvals.SetAlwaysAllow(false);
+            Console.WriteLine("Tool confirmations are enabled.");
+            return true;
+        }
+        if (input == "/trust")
+        {
+            Console.WriteLine(approvals.AlwaysAllow ? "No-confirmation mode is ON." : "Tool confirmations are ON.");
+            return true;
+        }
+        if (input == "/agent list")
+        {
+            foreach (var profile in AgentProfiles.Load()) Console.WriteLine($"{profile.Name}: {profile.Instructions}");
+            return true;
+        }
+        if (input.StartsWith("/agent create ", StringComparison.Ordinal))
+        {
+            var parts = input[14..].Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length != 2) Console.WriteLine("Usage: /agent create <name> <instructions>");
+            else
+            {
+                AgentProfiles.Create(parts[0], parts[1]);
+                Console.WriteLine($"Agent '{parts[0]}' created. Use /agent use {parts[0]}.");
+            }
+            return true;
+        }
+        if (input.StartsWith("/agent use ", StringComparison.Ordinal))
+        {
+            var name = input[11..].Trim();
+            var profile = AgentProfiles.Load().FirstOrDefault(x => x.Name == name);
+            if (profile is null) Console.WriteLine("Agent not found.");
+            else
+            {
+                session.AgentName = profile.Name;
+                session.AgentInstructions = profile.Instructions;
+                var system = session.Messages.FirstOrDefault(x => x.Role == "system");
+                if (system is not null) system.Content = AgentLoop.BuildSystemPrompt(profile.Instructions);
+                sessions.Save(session);
+                Console.WriteLine($"Using agent '{name}'.");
+            }
+            return true;
+        }
+        if (input.StartsWith("/agent run ", StringComparison.Ordinal))
+        {
+            var parts = input[11..].Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length != 2) Console.WriteLine("Usage: /agent run <name> <task>");
+            else
+            {
+                var profile = AgentProfiles.Load().FirstOrDefault(x => x.Name == parts[0]);
+                if (profile is null) Console.WriteLine("Agent not found.");
+                else
+                {
+                    var child = ChatSession.Create(session.Model);
+                    child.AgentName = profile.Name;
+                    child.AgentInstructions = profile.Instructions;
+                    child.Messages.Add(ChatMessage.User(parts[1]));
+                    sessions.Save(child);
+                    Console.WriteLine($"\n\u001b[38;2;123;145;174mStarting agent {profile.Name} | session {child.Id}\u001b[0m");
+                    try { await new AgentLoop(provider, new ToolRegistry(new ToolContext(session.Workspace, approvals)), sessions).RespondAsync(child, Console.Out, CancellationToken.None); }
+                    catch (Exception ex) when (ex is HttpRequestException or IOException or System.Text.Json.JsonException or TaskCanceledException)
+                    { Console.WriteLine($"\n\u001b[31mAgent failed: {Redact(ex.Message, config)}\u001b[0m"); }
+                    Console.WriteLine($"\nResume agent session with: zen-harness -continue {child.Id}");
+                }
+            }
+            return true;
+        }
+        if (input == "/agent use default")
+        {
+            session.AgentName = null;
+            session.AgentInstructions = null;
+            var system = session.Messages.FirstOrDefault(x => x.Role == "system");
+            if (system is not null) system.Content = AgentLoop.BuildSystemPrompt(null);
+            sessions.Save(session);
+            Console.WriteLine("Using default agent.");
+            return true;
+        }
+        if (input == "/help")
+        {
+            Console.WriteLine("/model list | /model <id> | /compact | /session | /trust [on|off] | /agent list | /agent create <name> <instructions> | /agent use <name|default> | /agent run <name> <task> | /exit");
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsSafeEndpoint(Uri endpoint)
+    {
+        if (endpoint.UserInfo.Length != 0 || endpoint.Query.Length != 0 || endpoint.Fragment.Length != 0) return false;
+        if (endpoint.Scheme == "https") return true;
+        return endpoint.Scheme == "http" && (endpoint.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            System.Net.IPAddress.TryParse(endpoint.Host, out var address) && System.Net.IPAddress.IsLoopback(address));
+    }
+
+    private static async Task CompactAsync(ChatSession session, OpenAiCompatibleClient provider)
+    {
+        if (session.Messages.Count < 5) { Console.WriteLine("Not enough history to compact."); return; }
+        var split = session.Messages.FindIndex(Math.Max(1, session.Messages.Count / 2), x => x.Role == "user");
+        if (split < 2) { Console.WriteLine("No complete earlier turn can be compacted yet."); return; }
+        var old = session.Messages.Skip(1).Take(split - 1).ToList();
+        var summaryPrompt = new List<ChatMessage>
+        {
+            ChatMessage.System("Summarize this conversation for continuity. Keep decisions, constraints, names, and unresolved tasks. Be concise."),
+            ChatMessage.User(string.Join("\n", old.Select(m => $"{m.Role}: {m.Content}")))
+        };
+        var summary = await provider.CompleteTextAsync(session.Model, summaryPrompt);
+        session.Messages = [session.Messages[0], ChatMessage.System($"Earlier conversation summary: {summary}"), .. session.Messages.Skip(split)];
+        Console.WriteLine("Earlier conversation compacted.");
+    }
+
+    private static void RenderHeader(string model, string id, AppConfig config)
+    {
+        var width = Math.Clamp(Console.WindowWidth - 4, 36, 96);
+        const string blue = "\u001b[38;2;42;112;190m";
+        const string light = "\u001b[38;2;111;171;235m";
+        const string muted = "\u001b[38;2;123;145;174m";
+        const string reset = "\u001b[0m";
+        var root = Truncate(Environment.CurrentDirectory, width - 4);
+        var info = Truncate($"v{config.Version} | by zendep | {model}", width - 4);
+        Console.WriteLine($"{blue}┌{new string('─', width)}┐{reset}");
+        WriteLine($"{light}\u001b[1mZEN-HARNESS{reset}", 11, width, blue, reset);
+        WriteLine($"{muted}{info}{reset}", info.Length, width, blue, reset);
+        WriteLine($"{muted}{root}{reset}", root.Length, width, blue, reset);
+        Console.WriteLine($"{blue}└{new string('─', width)}┘{reset}");
+        Console.WriteLine($"\u001b[38;2;123;145;174mSession {id} | /help for commands\u001b[0m\n");
+    }
+
+    private static void WriteLine(string text, int length, int width, string blue, string reset)
+        => Console.WriteLine($"{blue}│{reset}  {text}{new string(' ', Math.Max(0, width - length - 2))}{blue}│{reset}");
+
+    private static string Truncate(string value, int max) => value.Length <= max ? value : "..." + value[^(max - 3)..];
+    private static string Redact(string value, AppConfig config)
+        => SecretRedactor.Redact(SecretRedactor.Redact(value, config.ApiKey), config.BaseUrl);
+}
+
+internal sealed record AppConfig(string? BaseUrl, string? ApiKey, string Model, string Version)
+{
+    public static AppConfig Load() => new(Environment.GetEnvironmentVariable("AI_BASE_URL"),
+        Environment.GetEnvironmentVariable("AI_API_KEY"), Environment.GetEnvironmentVariable("AI_MODEL") ?? "(select model)",
+        typeof(AppConfig).Assembly.GetName().Version?.ToString(3) ?? "1.0.0");
+}

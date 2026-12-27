@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="zen-harness.csproj" />
+  <Project Path="zen-harness.Tests/ZenHarness.Tests.csproj" />
+</Solution>
