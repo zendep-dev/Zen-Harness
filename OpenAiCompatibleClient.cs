@@ -19,15 +19,20 @@ internal sealed class OpenAiCompatibleClient(HttpClient http, Uri baseUri)
 
     public async Task<string> CompleteTextAsync(string model, List<ChatMessage> messages)
     {
-        var response = await StreamAsync(model, messages, [], _ => { }, CancellationToken.None);
+        var response = await StreamAsync(model, messages, [], "default", _ => { }, CancellationToken.None);
         return response.Text;
     }
 
     public async Task<ProviderResult> StreamAsync(string model, List<ChatMessage> messages,
-        IReadOnlyList<ToolDefinition> tools, Action<string> onText, CancellationToken cancellationToken)
+        IReadOnlyList<ToolDefinition> tools, string effort, Action<string> onText, CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, BuildEndpoint("chat/completions"));
-        var payload = new ChatRequest(model, messages, tools.Count > 0, tools.Count > 0 ? tools : null, tools.Count > 0 ? new ToolChoice() : null);
+        var normalizedEffort = effort.Trim().ToLowerInvariant();
+        if (normalizedEffort is not ("default" or "low" or "high" or "max"))
+            throw new ArgumentOutOfRangeException(nameof(effort), "Effort must be default, low, high, or max.");
+        var payload = new ChatRequest(model, messages, true, tools.Count > 0 ? tools : null,
+            tools.Count > 0 ? new ToolChoice() : null, normalizedEffort == "default" ? null : normalizedEffort,
+            new StreamOptions());
         request.Content = JsonContent.Create(payload, HarnessJsonContext.Default.ChatRequest);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(60));
@@ -43,6 +48,7 @@ internal sealed class OpenAiCompatibleClient(HttpClient http, Uri baseUri)
         var text = new StringBuilder();
         var calls = new SortedDictionary<int, ToolCallBuffer>();
         var data = new StringBuilder();
+        var usage = new UsageStats();
         var totalBytes = 0;
         timeout.CancelAfter(TimeSpan.FromMinutes(2));
         while (await reader.ReadLineAsync(timeout.Token) is { } line)
@@ -52,7 +58,7 @@ internal sealed class OpenAiCompatibleClient(HttpClient http, Uri baseUri)
             if (totalBytes > 8 * 1024 * 1024) throw new JsonException("Streaming response exceeds 8 MiB.");
             if (line.Length == 0)
             {
-                if (data.Length > 0 && !ProcessEvent(data.ToString(), text, calls, onText)) break;
+                if (data.Length > 0 && !ProcessEvent(data.ToString(), text, calls, usage, onText)) break;
                 data.Clear();
                 continue;
             }
@@ -64,14 +70,25 @@ internal sealed class OpenAiCompatibleClient(HttpClient http, Uri baseUri)
                 data.Append(line[5..].TrimStart());
             }
         }
-        if (data.Length > 0) ProcessEvent(data.ToString(), text, calls, onText);
-        return new(text.ToString(), calls.Values.Select(x => x.Build()).Where(x => x is not null).Cast<ToolCall>().ToList());
+        if (data.Length > 0) ProcessEvent(data.ToString(), text, calls, usage, onText);
+        return new(text.ToString(), calls.Values.Select(x => x.Build()).Where(x => x is not null).Cast<ToolCall>().ToList(), usage);
     }
 
-    private static bool ProcessEvent(string raw, StringBuilder text, SortedDictionary<int, ToolCallBuffer> calls, Action<string> onText)
+    public Task<ProviderResult> StreamAsync(string model, List<ChatMessage> messages,
+        IReadOnlyList<ToolDefinition> tools, Action<string> onText, CancellationToken cancellationToken)
+        => StreamAsync(model, messages, tools, "default", onText, cancellationToken);
+
+    private static bool ProcessEvent(string raw, StringBuilder text, SortedDictionary<int, ToolCallBuffer> calls,
+        UsageStats usage, Action<string> onText)
     {
         if (raw == "[DONE]") return false;
         using var json = JsonDocument.Parse(raw);
+        if (json.RootElement.TryGetProperty("usage", out var usageJson))
+        {
+            usage.PromptTokens = ReadInt(usageJson, "prompt_tokens");
+            usage.CompletionTokens = ReadInt(usageJson, "completion_tokens");
+            usage.TotalTokens = ReadInt(usageJson, "total_tokens");
+        }
         if (!json.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0) return true;
         var delta = choices[0].GetProperty("delta");
         if (delta.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String)
@@ -104,6 +121,8 @@ internal sealed class OpenAiCompatibleClient(HttpClient http, Uri baseUri)
         return new Uri($"{root}/{path}");
     }
     private static string Limit(string value, int max) => value.Length <= max ? value : value[..max] + "...";
+    private static int? ReadInt(JsonElement value, string property)
+        => value.TryGetProperty(property, out var item) && item.TryGetInt32(out var result) ? result : null;
 
     private sealed class ToolCallBuffer
     {
@@ -120,15 +139,29 @@ internal sealed class OpenAiCompatibleClient(HttpClient http, Uri baseUri)
     }
 }
 
-internal sealed record ProviderResult(string Text, List<ToolCall> ToolCalls);
+internal sealed record ProviderResult(string Text, List<ToolCall> ToolCalls, UsageStats Usage, TimeSpan Elapsed = default);
 internal sealed record ChatRequest(
     [property: JsonPropertyName("model")] string model,
     [property: JsonPropertyName("messages")] List<ChatMessage> messages,
     [property: JsonPropertyName("stream")] bool stream,
     [property: JsonPropertyName("tools")] IReadOnlyList<ToolDefinition>? tools,
-    [property: JsonPropertyName("tool_choice")] ToolChoice? tool_choice);
+    [property: JsonPropertyName("tool_choice")] ToolChoice? tool_choice,
+    [property: JsonPropertyName("reasoning_effort")] string? reasoning_effort,
+    [property: JsonPropertyName("stream_options")] StreamOptions stream_options);
+internal sealed class StreamOptions
+{
+    [JsonPropertyName("include_usage")]
+    public bool IncludeUsage { get; set; } = true;
+}
 internal sealed class ToolChoice
 {
     [JsonPropertyName("type")]
     public string type { get; set; } = "auto";
+}
+
+internal sealed class UsageStats
+{
+    public int? PromptTokens { get; set; }
+    public int? CompletionTokens { get; set; }
+    public int? TotalTokens { get; set; }
 }

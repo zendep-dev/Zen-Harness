@@ -61,7 +61,6 @@ Prompts, responses, and tool results are stored locally under `~/.zen-harness/se
 ```sh
 dotnet build
 dotnet test
-dotnet publish -c Release -r osx-arm64
 ```
 
 Native AOT publishing requires the platform's native toolchain. CI builds and smoke-tests the supported release matrix.
@@ -78,28 +77,51 @@ Download the `.tar.gz` archive for your system from the [Releases](https://githu
 | macOS Intel | `macos-x64.tar.gz` |
 | macOS Apple Silicon | `macos-arm64.tar.gz` |
 
-On Unix, extract the archive into `~/.local/bin` or another directory on your `PATH`:
-
-```sh
-./install.sh v1.0.0
-```
-
-Manual install:
+On macOS or Linux, extract the archive into `~/.local/bin` or another directory on your `PATH`:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-tar -xzf zen-harness-<version>-<rid>.tar.gz -C "$HOME/.local/bin"
+tar -xzf zen-harness-v1.0.0-<platform>.tar.gz -C "$HOME/.local/bin"
 export PATH="$HOME/.local/bin:$PATH"
 zen
 ```
 
-On Windows, extract the `.tar.gz` archive into a directory included in your user `PATH`, then run `zen.exe` or `zen-harness.exe`.
+Examples:
+
+```sh
+# macOS Apple Silicon
+tar -xzf zen-harness-v1.0.0-macos-arm64.tar.gz -C "$HOME/.local/bin"
+
+# macOS Intel
+tar -xzf zen-harness-v1.0.0-macos-x64.tar.gz -C "$HOME/.local/bin"
+
+# Linux x64
+tar -xzf zen-harness-v1.0.0-linux-x64.tar.gz -C "$HOME/.local/bin"
+
+# Linux ARM64
+tar -xzf zen-harness-v1.0.0-linux-arm64.tar.gz -C "$HOME/.local/bin"
+```
+
+On Windows x64, extract `zen-harness-v1.0.0-win-x64.tar.gz` with an archive tool, add the extracted directory to the user `PATH`, then run `zen.exe` or `zen-harness.exe`.
+
+PowerShell example:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\bin" | Out-Null
+tar -xzf .\zen-harness-v1.0.0-win-x64.tar.gz -C "$HOME\bin"
+$env:Path = "$HOME\bin;" + $env:Path
+zen.exe
+```
 
 GitHub also provides automatically generated source archives on the release page, and the complete source remains available in the repository.
 
 ## Install Script
 
-The included `install.sh` downloads the matching release archive, verifies its SHA-256 checksum, and installs both command names into `~/.local/bin`.
+On macOS or Linux, the included `install.sh` detects the current architecture, downloads the matching release archive, verifies its SHA-256 checksum, and installs both command names into `~/.local/bin`:
+
+```sh
+./install.sh v1.0.0
+```
 
 ## Build From Source
 
@@ -108,10 +130,19 @@ Building from source requires the .NET 10 SDK and the native toolchain for the t
 ```sh
 dotnet restore
 dotnet test
-dotnet publish zen-harness.csproj -c Release -r osx-arm64 -o publish
 ```
 
-Replace `osx-arm64` with `osx-x64`, `linux-x64`, `linux-arm64`, or `win-x64` for another target. Native AOT builds may require the platform's C/C++ linker tools.
+Publish a Native AOT binary for the current or another platform with the matching RID:
+
+| Target | Command |
+| --- | --- |
+| macOS Apple Silicon | `dotnet publish -c Release -r osx-arm64 -o publish` |
+| macOS Intel | `dotnet publish -c Release -r osx-x64 -o publish` |
+| Linux x64 | `dotnet publish -c Release -r linux-x64 -o publish` |
+| Linux ARM64 | `dotnet publish -c Release -r linux-arm64 -o publish` |
+| Windows x64 | `dotnet publish -c Release -r win-x64 -o publish` |
+
+Native AOT publishing requires the target platform's native toolchain, including C/C++ linker tools. Cross-platform publishing may require a matching SDK/toolchain or a build runner for the target OS.
 
 ## Docker
 

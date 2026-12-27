@@ -8,6 +8,7 @@ internal sealed class ChatSession
     public string Model { get; set; } = "";
     public string Workspace { get; set; } = "";
     public List<ChatMessage> Messages { get; set; } = [];
+    public string Effort { get; set; } = "default";
     public string? AgentName { get; set; }
     public string? AgentInstructions { get; set; }
     public static ChatSession Create(string model) => new() { Id = Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(8)), Model = model, Workspace = Path.GetFullPath(Environment.CurrentDirectory) };
@@ -60,4 +61,5 @@ internal sealed class ToolFunction
 [JsonSerializable(typeof(ToolDefinition))]
 [JsonSerializable(typeof(ToolChoice))]
 [JsonSerializable(typeof(AppConfig))]
+[JsonSerializable(typeof(StreamOptions))]
 internal partial class HarnessJsonContext : JsonSerializerContext;

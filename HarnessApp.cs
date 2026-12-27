@@ -6,7 +6,7 @@ internal static class HarnessApp
 {
     public static async Task<int> RunAsync(string[] args)
     {
-        Console.OutputEncoding = Encoding.UTF8;
+        TerminalUi.Initialize();
         var config = AppConfig.Load();
         if (config.BaseUrl is null || config.ApiKey is null)
         {
@@ -46,11 +46,12 @@ internal static class HarnessApp
             Console.WriteLine("\u001b[33mWARNING: persistent no-confirmation mode is ON for this workspace. Model-generated commands and writes can run without asking. Use /trust off to disable.\u001b[0m");
         var tools = new ToolRegistry(new ToolContext(Environment.CurrentDirectory, approvals));
         var agent = new AgentLoop(provider, tools, sessions);
-        RenderHeader(session.Model, session.Id, config);
+        var ui = new TerminalUi();
+        ui.Header(session, config);
 
         while (true)
         {
-            Console.Write("\u001b[38;2;111;171;235m❯\u001b[0m ");
+            ui.Prompt();
             var input = Console.ReadLine();
             if (input is null || input.Trim() is "/exit" or "/quit") break;
             if (string.IsNullOrWhiteSpace(input)) continue;
@@ -60,7 +61,9 @@ internal static class HarnessApp
             sessions.Save(session);
             try
             {
-                await agent.RespondAsync(session, Console.Out, CancellationToken.None);
+                ui.BeginResponse();
+                var response = await agent.RespondAsync(session, new UiWriter(ui), CancellationToken.None);
+                ui.EndResponse(response.Usage, response.Elapsed);
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException or System.Text.Json.JsonException or TaskCanceledException)
             {
@@ -76,6 +79,24 @@ internal static class HarnessApp
     private static async Task<bool> HandleCommand(string input, ChatSession session, SessionStore sessions,
         OpenAiCompatibleClient provider, ApprovalPolicy approvals, AppConfig config)
     {
+        if (input == "/effort")
+        {
+            Console.WriteLine($"Effort: [{session.Effort}]  default | low | high | max");
+            return true;
+        }
+        if (input.StartsWith("/effort ", StringComparison.Ordinal))
+        {
+            var effort = input[8..].Trim().ToLowerInvariant();
+            if (effort is not ("default" or "low" or "high" or "max"))
+                Console.WriteLine("Usage: /effort default|low|high|max");
+            else
+            {
+                session.Effort = effort;
+                sessions.Save(session);
+                Console.WriteLine($"Effort set to {effort}.");
+            }
+            return true;
+        }
         if (input == "/model list")
         {
             foreach (var model in await provider.ListModelsAsync()) Console.WriteLine(model);
@@ -189,7 +210,7 @@ internal static class HarnessApp
         }
         if (input == "/help")
         {
-            Console.WriteLine("/model list | /model <id> | /compact | /session | /trust [on|off] | /agent list | /agent create <name> <instructions> | /agent use <name|default> | /agent run <name> <task> | /exit");
+            Console.WriteLine("/model list | /model <id> | /effort [default|low|high|max] | /compact | /session | /trust [on|off] | /agent list | /agent create <name> <instructions> | /agent use <name|default> | /agent run <name> <task> | /exit");
             return true;
         }
         return false;
@@ -219,29 +240,17 @@ internal static class HarnessApp
         Console.WriteLine("Earlier conversation compacted.");
     }
 
-    private static void RenderHeader(string model, string id, AppConfig config)
-    {
-        var width = Math.Clamp(Console.WindowWidth - 4, 36, 96);
-        const string blue = "\u001b[38;2;42;112;190m";
-        const string light = "\u001b[38;2;111;171;235m";
-        const string muted = "\u001b[38;2;123;145;174m";
-        const string reset = "\u001b[0m";
-        var root = Truncate(Environment.CurrentDirectory, width - 4);
-        var info = Truncate($"v{config.Version} | by zendep | {model}", width - 4);
-        Console.WriteLine($"{blue}┌{new string('─', width)}┐{reset}");
-        WriteLine($"{light}\u001b[1mZEN-HARNESS{reset}", 11, width, blue, reset);
-        WriteLine($"{muted}{info}{reset}", info.Length, width, blue, reset);
-        WriteLine($"{muted}{root}{reset}", root.Length, width, blue, reset);
-        Console.WriteLine($"{blue}└{new string('─', width)}┘{reset}");
-        Console.WriteLine($"\u001b[38;2;123;145;174mSession {id} | /help for commands\u001b[0m\n");
-    }
-
-    private static void WriteLine(string text, int length, int width, string blue, string reset)
-        => Console.WriteLine($"{blue}│{reset}  {text}{new string(' ', Math.Max(0, width - length - 2))}{blue}│{reset}");
-
-    private static string Truncate(string value, int max) => value.Length <= max ? value : "..." + value[^(max - 3)..];
     private static string Redact(string value, AppConfig config)
         => SecretRedactor.Redact(SecretRedactor.Redact(value, config.ApiKey), config.BaseUrl);
+
+    private sealed class UiWriter(TerminalUi ui) : TextWriter
+    {
+        public override Encoding Encoding => Encoding.UTF8;
+        public override void Write(char value) => ui.WriteAssistantText(value.ToString());
+        public override void Write(string? value) { if (value is not null) ui.WriteAssistantText(value); }
+        public override void WriteLine() => Console.WriteLine();
+        public override void WriteLine(string? value) { if (value is not null) ui.WriteAssistantText(value); Console.WriteLine(); }
+    }
 }
 
 internal sealed record AppConfig(string? BaseUrl, string? ApiKey, string Model, string Version)

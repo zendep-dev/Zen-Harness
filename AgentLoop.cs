@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace ZenHarness;
 
 internal sealed class AgentLoop(OpenAiCompatibleClient provider, ToolRegistry tools, SessionStore sessions)
@@ -6,21 +8,26 @@ internal sealed class AgentLoop(OpenAiCompatibleClient provider, ToolRegistry to
     public static string BuildSystemPrompt(string? agentInstructions)
         => BaseInstructions + (agentInstructions is null ? "" : $"\nAgent profile: {agentInstructions}");
 
-    public async Task RespondAsync(ChatSession session, TextWriter output, CancellationToken cancellationToken)
+    public async Task<ProviderResult> RespondAsync(ChatSession session, TextWriter output, CancellationToken cancellationToken)
     {
         if (!session.Messages.Any(x => x.Role == "system"))
             session.Messages.Insert(0, ChatMessage.System(BuildSystemPrompt(session.AgentInstructions)));
+        var timer = Stopwatch.StartNew();
+        var usage = new UsageStats();
         for (var turn = 0; turn < 12; turn++)
         {
             output.WriteLine("\u001b[38;2;123;145;174m│ zen\u001b[0m");
             var result = await provider.StreamAsync(session.Model, session.Messages, tools.Definitions,
-                chunk => output.Write(chunk), cancellationToken);
+                session.Effort, chunk => output.Write(chunk), cancellationToken);
+            usage.PromptTokens = Add(usage.PromptTokens, result.Usage.PromptTokens);
+            usage.CompletionTokens = Add(usage.CompletionTokens, result.Usage.CompletionTokens);
+            usage.TotalTokens = Add(usage.TotalTokens, result.Usage.TotalTokens);
             await output.WriteLineAsync();
             if (result.ToolCalls.Count == 0)
             {
                 session.Messages.Add(ChatMessage.Assistant(result.Text));
                 sessions.Save(session);
-                return;
+                return new ProviderResult(result.Text, result.ToolCalls, usage, timer.Elapsed);
             }
             session.Messages.Add(ChatMessage.Assistant(result.Text, result.ToolCalls));
             sessions.Save(session);
@@ -34,4 +41,6 @@ internal sealed class AgentLoop(OpenAiCompatibleClient provider, ToolRegistry to
         }
         throw new InvalidOperationException("Tool loop limit reached (12 turns).");
     }
+
+    private static int? Add(int? left, int? right) => left.HasValue && right.HasValue ? left.Value + right.Value : right ?? left;
 }

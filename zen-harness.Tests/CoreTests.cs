@@ -58,6 +58,38 @@ public sealed class CoreTests
     }
 
     [Fact]
+    public async Task StreamParserReadsUsageOnlyEventAndEffortIsSent()
+    {
+        const string sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n" +
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":4,\"total_tokens\":15}}\n\n" +
+            "data: [DONE]\n\n";
+        string? body = null;
+        using var http = new HttpClient(new StubHandler((request, _) =>
+        {
+            body = request.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(sse, Encoding.UTF8, "text/event-stream") };
+        }));
+        var client = new OpenAiCompatibleClient(http, new Uri("https://localhost"));
+        var output = new StringBuilder();
+        var result = await client.StreamAsync("m", [], [], "high", chunk => output.Append(chunk), CancellationToken.None);
+        using var json = JsonDocument.Parse(body!);
+        Assert.Equal("high", json.RootElement.GetProperty("reasoning_effort").GetString());
+        Assert.Equal("hello", result.Text);
+        Assert.Equal("hello", output.ToString());
+        Assert.Equal(11, result.Usage.PromptTokens);
+        Assert.Equal(4, result.Usage.CompletionTokens);
+        Assert.Equal(15, result.Usage.TotalTokens);
+    }
+
+    [Fact]
+    public async Task StreamRejectsUnknownEffort()
+    {
+        using var http = new HttpClient(new StubHandler((_, _) => throw new InvalidOperationException("Request must not be sent.")));
+        var client = new OpenAiCompatibleClient(http, new Uri("https://localhost"));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.StreamAsync("m", [], [], "turbo", _ => { }, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task HttpErrorsDoNotLeakAuthorizationHeader()
     {
         using var http = new HttpClient(new StubHandler((_, _) => new HttpResponseMessage(HttpStatusCode.BadRequest)
