@@ -27,9 +27,13 @@ jobs:
       - run: dotnet restore
       - run: dotnet build --no-restore
       - run: dotnet test --no-restore
-      - uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Scan working tree with Gitleaks
+        shell: bash
+        run: |
+          version=8.24.3
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_x64.tar.gz" -o gitleaks.tar.gz
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks dir . --redact --exit-code 2
       - name: Scan source for credential-like values
         shell: bash
         run: |
@@ -79,6 +83,7 @@ jobs:
         run: |
           $env:AI_BASE_URL = $null
           $env:AI_API_KEY = $null
-          $output = & .\publish\Zen-Harness.exe 2>&1
+          if (-not (Test-Path .\publish\Zen-Harness.exe)) { throw "Native executable was not published" }
+          cmd /c .\publish\Zen-Harness.exe > windows-smoke.txt 2>&1
           if ($LASTEXITCODE -ne 1) { throw "Expected exit 1" }
-          if (($output -join "`n") -notmatch 'Set AI_BASE_URL and AI_API_KEY') { throw "Expected config error" }
+          if ((Get-Content windows-smoke.txt -Raw) -notmatch 'Set AI_BASE_URL and AI_API_KEY') { throw "Expected config error" }
