@@ -144,7 +144,6 @@ Publish a Native AOT binary for the current or another platform with the matchin
 
 Native AOT publishing requires the target platform's native toolchain, including C/C++ linker tools. Cross-platform publishing may require a matching SDK/toolchain or a build runner for the target OS.
 
-The terminal context indicator uses model metadata from the configured API when available, then falls back to the public models.dev catalog. For private, local, or unlisted models, set `AI_CONTEXT_LIMIT` to the model's context-window size; without metadata the UI reports the limit as unknown rather than guessing.
 
 ## Docker
 

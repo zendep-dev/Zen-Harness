@@ -18,7 +18,7 @@ internal sealed class TerminalUi
         catch (ArgumentOutOfRangeException) { Console.Write("\u001b[2J\u001b[H"); }
     }
 
-    public void Header(ChatSession session, AppConfig config, long usedTokens = 0, int? contextLimit = null)
+    public void Header(ChatSession session, AppConfig config)
     {
         var width = Math.Clamp(GetWidth(), 40, 120);
         var logoWidth = Logo.Max(line => line.Length);
@@ -28,7 +28,6 @@ internal sealed class TerminalUi
         Console.WriteLine($"{Bright}{Center(title, width)}{Reset}");
         Console.WriteLine($"{Muted}{Center(Environment.CurrentDirectory, width)}{Reset}");
         Console.WriteLine($"{Blue}{new string('─', width)}{Reset}");
-        DrawContext(usedTokens, contextLimit, width);
         Console.WriteLine($"{Muted}session {session.Id}  ·  /help for commands{Reset}\n");
     }
 
@@ -56,28 +55,22 @@ internal sealed class TerminalUi
         catch (IOException) { }
         catch (ArgumentOutOfRangeException) { }
         var top = Math.Max(0, (height - 10) / 2);
-        Console.Write(new string('\n', top));
-        foreach (var line in new[] { "██████╗ ███████╗███╗   ██╗", "╚══██╔╝ ██╔════╝████╗  ██║", "  ██╔╝  █████╗  ██╔██╗ ██║", " ██╔╝   ██╔══╝  ██║╚██╗██║", "██████╗ ███████╗██║ ╚████║", "╚═════╝ ╚══════╝╚═╝  ╚═══╝" })
-            Console.WriteLine($"{Blue}{Center(line, width)}{Reset}");
-        Console.WriteLine();
-        Console.WriteLine($"{Muted}{Center("Session saved · " + sessionId, width)}{Reset}");
-        Console.WriteLine();
-        Console.WriteLine($"{Bright}{Center("Continue this chat", width)}{Reset}");
-        Console.WriteLine($"{Blue}{Center($"zen-harness -continue {sessionId}", width)}{Reset}");
-        Console.WriteLine();
+        var lines = new List<string> { "", "██████╗ ███████╗███╗   ██╗", "╚══██╔╝ ██╔════╝████╗  ██║", "  ██╔╝  █████╗  ██╔██╗ ██║", " ██╔╝   ██╔══╝  ██║╚██╗██║", "██████╗ ███████╗██║ ╚████║", "╚═════╝ ╚══════╝╚═╝  ╚═══╝", "", "Session saved · " + sessionId, "", "CONTINUE THIS CHAT", $"zen-harness -continue {sessionId}", "" };
+        Console.Write(new string('\n', Math.Max(0, (height - lines.Count) / 2)));
+        foreach (var line in lines)
+        {
+            var color = line.StartsWith("zen-harness ", StringComparison.Ordinal) ? Bright : line.StartsWith("CONTINUE", StringComparison.Ordinal) ? Bright : Blue;
+            Console.WriteLine($"{color}{Center(line, width)}{Reset}");
+        }
     }
 
-    public void Status(ChatSession session, UsageStats usage, TimeSpan elapsed, int? contextLimit = null)
+    public void Status(ChatSession session, UsageStats usage, TimeSpan elapsed)
     {
         var rate = usage.CompletionTokens is > 0 && elapsed.TotalSeconds > 0
             ? usage.CompletionTokens.Value / elapsed.TotalSeconds : 0;
         var width = Math.Clamp(GetWidth(), 40, 120);
-        var used = usage.PromptTokens.HasValue && usage.CompletionTokens.HasValue
-            ? usage.PromptTokens.Value + usage.CompletionTokens.Value : (int?)null;
-        var context = used.HasValue
-            ? contextLimit.HasValue ? $"{used.Value:N0}/{contextLimit.Value:N0} used" : $"~{used.Value:N0} used · limit unknown"
-            : "context n/a";
-        var line = $"{session.Model}  ·  effort {session.Effort}  ·  {context}  ·  {rate:0.0} tok/s";
+        var tokens = usage.TotalTokens?.ToString("N0") ?? "n/a";
+        var line = $"{session.Model}  ·  effort {session.Effort}  ·  {tokens} tokens  ·  {rate:0.0} tok/s";
         Console.WriteLine($"{Blue}{new string('─', width)}{Reset}");
         Console.WriteLine($"{Muted}{line}{Reset}");
     }
@@ -94,17 +87,6 @@ internal sealed class TerminalUi
         var prompt = usage.PromptTokens?.ToString("N0") ?? "n/a";
         var completion = usage.CompletionTokens?.ToString("N0") ?? "n/a";
         Console.WriteLine($"{Muted}  usage {tokens} tokens  ·  prompt {prompt}  ·  output {completion}  ·  {elapsed.TotalSeconds:0.0}s{Reset}");
-    }
-
-    private static void DrawContext(long used, int? limit, int width)
-    {
-        const int barWidth = 24;
-        var ratio = limit is > 0 ? Math.Clamp((double)used / limit.Value, 0, 1) : 0;
-        var filled = limit.HasValue ? (int)Math.Round(ratio * barWidth) : 0;
-        var bar = new string('█', filled) + new string('░', barWidth - filled);
-        var label = limit.HasValue ? $"{used:N0}/{limit.Value:N0} used" : used > 0 ? $"~{used:N0} used · limit unknown" : "waiting for usage · limit unknown";
-        Console.WriteLine($"{Bright}context{Reset}  {Blue}{bar}{Reset}  {label}");
-        Console.WriteLine($"{Muted}{new string('─', width)}{Reset}");
     }
 
     private static string Center(string value, int width)

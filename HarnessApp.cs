@@ -48,13 +48,8 @@ internal static class HarnessApp
         var agent = new AgentLoop(provider, tools, sessions);
         var ui = new TerminalUi();
         var lastUsage = new UsageStats();
-        int? contextLimit = null;
-        try { contextLimit = await provider.GetContextLimitAsync(session.Model); }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or System.Text.Json.JsonException or TaskCanceledException) { }
-        if (!contextLimit.HasValue && int.TryParse(Environment.GetEnvironmentVariable("AI_CONTEXT_LIMIT"), out var configuredLimit) && configuredLimit > 0)
-            contextLimit = configuredLimit;
-        ui.Header(session, config, session.Messages.Sum(x => EstimateTokens(x.Content)), contextLimit);
-        ui.Status(session, lastUsage, TimeSpan.Zero, contextLimit);
+        ui.Header(session, config);
+        ui.Status(session, lastUsage, TimeSpan.Zero);
 
         while (true)
         {
@@ -62,19 +57,7 @@ internal static class HarnessApp
             var input = Console.ReadLine();
             if (input is null || input.Trim() is "/exit" or "/quit") break;
             if (string.IsNullOrWhiteSpace(input)) continue;
-            var previousModel = session.Model;
-            if (await HandleCommand(input.Trim(), session, sessions, provider, approvals, config))
-            {
-                if (!string.Equals(previousModel, session.Model, StringComparison.Ordinal))
-                {
-                    try { contextLimit = await provider.GetContextLimitAsync(session.Model); }
-                    catch (Exception ex) when (ex is HttpRequestException or IOException or System.Text.Json.JsonException or TaskCanceledException) { contextLimit = null; }
-                    if (!contextLimit.HasValue && int.TryParse(Environment.GetEnvironmentVariable("AI_CONTEXT_LIMIT"), out var fallbackLimit) && fallbackLimit > 0)
-                        contextLimit = fallbackLimit;
-                    ui.Status(session, lastUsage, TimeSpan.Zero, contextLimit);
-                }
-                continue;
-            }
+            if (await HandleCommand(input.Trim(), session, sessions, provider, approvals, config)) continue;
 
             ui.UserMessage(input);
             session.Messages.Add(ChatMessage.User(input));
@@ -85,12 +68,12 @@ internal static class HarnessApp
                 var response = await agent.RespondAsync(session, new UiWriter(ui), CancellationToken.None, ui);
                 ui.EndResponse(response.Usage, response.Elapsed);
                 lastUsage = response.Usage;
-                ui.Status(session, lastUsage, response.Elapsed, contextLimit);
+                ui.Status(session, lastUsage, response.Elapsed);
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException or System.Text.Json.JsonException or TaskCanceledException)
             {
                 Console.WriteLine($"\n\u001b[31mRequest failed: {Redact(ex.Message, config)}\u001b[0m");
-                ui.Status(session, lastUsage, TimeSpan.Zero, contextLimit);
+                ui.Status(session, lastUsage, TimeSpan.Zero);
             }
             sessions.Save(session);
         }
@@ -265,8 +248,6 @@ internal static class HarnessApp
 
     private static string Redact(string value, AppConfig config)
         => SecretRedactor.Redact(SecretRedactor.Redact(value, config.ApiKey), config.BaseUrl);
-
-    private static int EstimateTokens(string text) => string.IsNullOrWhiteSpace(text) ? 0 : Math.Max(1, text.Length / 4);
 
     internal sealed class UiWriter : TextWriter
     {

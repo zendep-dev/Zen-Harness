@@ -8,14 +8,6 @@ namespace ZenHarness.Tests;
 
 public sealed class CoreTests
 {
-    [Theory]
-    [InlineData("api.openai.com", "openai")]
-    [InlineData("openrouter.ai", "openrouter")]
-    [InlineData("api.deepseek.com", "deepseek")]
-    [InlineData("custom.example", null)]
-    public void ContextCatalogMapsProviderHosts(string host, string? expected)
-        => Assert.Equal(expected, ModelContextCatalog.ProviderKeyForTests(host));
-
     [Fact]
     public async Task StreamParserAssemblesFragmentedToolCallsAndText()
     {
