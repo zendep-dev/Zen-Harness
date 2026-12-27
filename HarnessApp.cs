@@ -47,7 +47,13 @@ internal static class HarnessApp
         var tools = new ToolRegistry(new ToolContext(Environment.CurrentDirectory, approvals));
         var agent = new AgentLoop(provider, tools, sessions);
         var ui = new TerminalUi();
-        ui.Header(session, config);
+        var lastUsage = new UsageStats();
+        var contextLimit = int.TryParse(Environment.GetEnvironmentVariable("AI_CONTEXT_LIMIT"), out var configuredLimit) && configuredLimit > 0
+            ? configuredLimit : (int?)null;
+        ui.Header(session, config, session.Messages.Sum(x => EstimateTokens(x.Content)), contextLimit);
+        if (!contextLimit.HasValue)
+            ui.HeaderNotice("Set AI_CONTEXT_LIMIT to show the model's context window size.");
+        ui.Status(session, lastUsage, TimeSpan.Zero, contextLimit);
 
         while (true)
         {
@@ -57,17 +63,21 @@ internal static class HarnessApp
             if (string.IsNullOrWhiteSpace(input)) continue;
             if (await HandleCommand(input.Trim(), session, sessions, provider, approvals, config)) continue;
 
+            ui.UserMessage(input);
             session.Messages.Add(ChatMessage.User(input));
             sessions.Save(session);
             try
             {
                 ui.BeginResponse();
-                var response = await agent.RespondAsync(session, new UiWriter(ui), CancellationToken.None);
+                var response = await agent.RespondAsync(session, new UiWriter(ui), CancellationToken.None, ui);
                 ui.EndResponse(response.Usage, response.Elapsed);
+                lastUsage = response.Usage;
+                ui.Status(session, lastUsage, response.Elapsed, contextLimit);
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException or System.Text.Json.JsonException or TaskCanceledException)
             {
                 Console.WriteLine($"\n\u001b[31mRequest failed: {Redact(ex.Message, config)}\u001b[0m");
+                ui.Status(session, lastUsage, TimeSpan.Zero, contextLimit);
             }
             sessions.Save(session);
         }
@@ -190,7 +200,7 @@ internal static class HarnessApp
                     child.Messages.Add(ChatMessage.User(parts[1]));
                     sessions.Save(child);
                     Console.WriteLine($"\n\u001b[38;2;123;145;174mStarting agent {profile.Name} | session {child.Id}\u001b[0m");
-                    try { await new AgentLoop(provider, new ToolRegistry(new ToolContext(session.Workspace, approvals)), sessions).RespondAsync(child, Console.Out, CancellationToken.None); }
+                    try { await new AgentLoop(provider, new ToolRegistry(new ToolContext(session.Workspace, approvals)), sessions).RespondAsync(child, new UiWriter(new TerminalUi()), CancellationToken.None, new TerminalUi()); }
                     catch (Exception ex) when (ex is HttpRequestException or IOException or System.Text.Json.JsonException or TaskCanceledException)
                     { Console.WriteLine($"\n\u001b[31mAgent failed: {Redact(ex.Message, config)}\u001b[0m"); }
                     Console.WriteLine($"\nResume agent session with: zen-harness -continue {child.Id}");
@@ -243,13 +253,17 @@ internal static class HarnessApp
     private static string Redact(string value, AppConfig config)
         => SecretRedactor.Redact(SecretRedactor.Redact(value, config.ApiKey), config.BaseUrl);
 
-    private sealed class UiWriter(TerminalUi ui) : TextWriter
+    private static int EstimateTokens(string text) => string.IsNullOrWhiteSpace(text) ? 0 : Math.Max(1, text.Length / 4);
+
+    internal sealed class UiWriter : TextWriter
     {
+        public UiWriter(TerminalUi ui) => Ui = ui;
+        public TerminalUi Ui { get; }
         public override Encoding Encoding => Encoding.UTF8;
-        public override void Write(char value) => ui.WriteAssistantText(value.ToString());
-        public override void Write(string? value) { if (value is not null) ui.WriteAssistantText(value); }
+        public override void Write(char value) => Ui.WriteAssistantText(value.ToString());
+        public override void Write(string? value) { if (value is not null) Ui.WriteAssistantText(value); }
         public override void WriteLine() => Console.WriteLine();
-        public override void WriteLine(string? value) { if (value is not null) ui.WriteAssistantText(value); Console.WriteLine(); }
+        public override void WriteLine(string? value) { if (value is not null) Ui.WriteAssistantText(value); Console.WriteLine(); }
     }
 }
 

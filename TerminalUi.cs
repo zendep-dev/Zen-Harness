@@ -8,6 +8,7 @@ internal sealed class TerminalUi
     private const string Bright = "\u001b[38;2;145;205;255m";
     private const string Muted = "\u001b[38;2;112;132;160m";
     private const string Reset = "\u001b[0m";
+    private static readonly string[] Logo = ["██████╗ ███████╗███╗   ██╗", "╚══██╔╝ ██╔════╝████╗  ██║", "  ██╔╝  █████╗  ██╔██╗ ██║", " ██╔╝   ██╔══╝  ██║╚██╗██║", "██████╗ ███████╗██║ ╚████║", "╚═════╝ ╚══════╝╚═╝  ╚═══╝"];
 
     public static void Initialize()
     {
@@ -17,15 +18,49 @@ internal sealed class TerminalUi
         catch (ArgumentOutOfRangeException) { Console.Write("\u001b[2J\u001b[H"); }
     }
 
-    public void Header(ChatSession session, AppConfig config, long totalTokens = 0)
+    public void Header(ChatSession session, AppConfig config, long usedTokens = 0, int? contextLimit = null)
     {
-        Console.WriteLine($"{Blue}ZEN-HARNESS{Reset}  {Muted}v{config.Version}  |  {session.Model}  |  effort: {session.Effort}  |  total: {totalTokens} tokens{Reset}");
-        Console.WriteLine($"{Blue}{new string('─', Math.Clamp(GetWidth(), 32, 100) - 1)}{Reset}");
-        Console.WriteLine($"{Muted}Session {session.Id}  |  /help  /effort  /model  /exit{Reset}\n");
+        var width = Math.Clamp(GetWidth(), 40, 120);
+        var logoWidth = Logo.Max(line => line.Length);
+        foreach (var line in Logo)
+            Console.WriteLine($"{Blue}{new string(' ', Math.Max(0, (width - logoWidth) / 2))}{line}{Reset}");
+        var title = $"v{config.Version}  |  {session.Model}";
+        Console.WriteLine($"{Bright}{Center(title, width)}{Reset}");
+        Console.WriteLine($"{Muted}{Center(Environment.CurrentDirectory, width)}{Reset}");
+        Console.WriteLine($"{Blue}{new string('─', width)}{Reset}");
+        DrawContext(usedTokens, contextLimit, width);
+        Console.WriteLine($"{Muted}session {session.Id}  ·  /help for commands{Reset}\n");
     }
 
     public void Prompt() => Console.Write($"{Bright}❯{Reset} ");
     public void BeginResponse() => Console.WriteLine($"{Muted}│ zen{Reset}");
+
+    public void UserMessage(string text) => Console.WriteLine($"\n{Bright}you{Reset}\n{text}\n");
+
+    public void ToolStart(string name) => Console.WriteLine($"{Blue}  ◇ {name}{Reset}");
+
+    public void ToolResult(string text)
+    {
+        var shortText = text.Length > 240 ? text[..240] + "..." : text;
+        Console.WriteLine($"{Muted}  {shortText.Replace("\n", "\n  ")}{Reset}");
+    }
+
+    public void HeaderNotice(string message) => Console.WriteLine($"{Muted}{message}{Reset}");
+
+    public void Status(ChatSession session, UsageStats usage, TimeSpan elapsed, int? contextLimit = null)
+    {
+        var rate = usage.CompletionTokens is > 0 && elapsed.TotalSeconds > 0
+            ? usage.CompletionTokens.Value / elapsed.TotalSeconds : 0;
+        var width = Math.Clamp(GetWidth(), 40, 120);
+        var used = usage.PromptTokens.HasValue && usage.CompletionTokens.HasValue
+            ? usage.PromptTokens.Value + usage.CompletionTokens.Value : (int?)null;
+        var context = used.HasValue
+            ? contextLimit.HasValue ? $"{used.Value:N0}/{contextLimit.Value:N0} used" : $"~{used.Value:N0} used · limit unknown"
+            : "context n/a";
+        var line = $"{session.Model}  ·  effort {session.Effort}  ·  {context}  ·  {rate:0.0} tok/s";
+        Console.WriteLine($"{Blue}{new string('─', width)}{Reset}");
+        Console.WriteLine($"{Muted}{line}{Reset}");
+    }
 
     public void WriteAssistantText(string text)
     {
@@ -35,13 +70,27 @@ internal sealed class TerminalUi
 
     public void EndResponse(UsageStats usage, TimeSpan elapsed)
     {
-        Console.WriteLine();
-        var rate = usage.CompletionTokens is > 0 && elapsed.TotalSeconds > 0
-            ? usage.CompletionTokens.Value / elapsed.TotalSeconds : 0;
-        var tokens = usage.TotalTokens?.ToString() ?? "n/a";
-        var prompt = usage.PromptTokens?.ToString() ?? "n/a";
-        var completion = usage.CompletionTokens?.ToString() ?? "n/a";
-        Console.WriteLine($"{Muted}└─ tokens {tokens} (prompt {prompt}, output {completion})  |  {rate:0.0} tok/s{Reset}\n");
+        var tokens = usage.TotalTokens?.ToString("N0") ?? "n/a";
+        var prompt = usage.PromptTokens?.ToString("N0") ?? "n/a";
+        var completion = usage.CompletionTokens?.ToString("N0") ?? "n/a";
+        Console.WriteLine($"{Muted}  usage {tokens} tokens  ·  prompt {prompt}  ·  output {completion}  ·  {elapsed.TotalSeconds:0.0}s{Reset}");
+    }
+
+    private static void DrawContext(long used, int? limit, int width)
+    {
+        const int barWidth = 24;
+        var ratio = limit is > 0 ? Math.Clamp((double)used / limit.Value, 0, 1) : 0;
+        var filled = limit.HasValue ? (int)Math.Round(ratio * barWidth) : 0;
+        var bar = new string('█', filled) + new string('░', barWidth - filled);
+        var label = limit.HasValue ? $"{used:N0}/{limit.Value:N0} used" : used > 0 ? $"~{used:N0} used · limit unknown" : "waiting for usage · limit unknown";
+        Console.WriteLine($"{Bright}context{Reset}  {Blue}{bar}{Reset}  {label}");
+        Console.WriteLine($"{Muted}{new string('─', width)}{Reset}");
+    }
+
+    private static string Center(string value, int width)
+    {
+        if (value.Length >= width) return value;
+        return new string(' ', (width - value.Length) / 2) + value;
     }
 
     public static int GetWidth()

@@ -8,7 +8,7 @@ internal sealed class AgentLoop(OpenAiCompatibleClient provider, ToolRegistry to
     public static string BuildSystemPrompt(string? agentInstructions)
         => BaseInstructions + (agentInstructions is null ? "" : $"\nAgent profile: {agentInstructions}");
 
-    public async Task<ProviderResult> RespondAsync(ChatSession session, TextWriter output, CancellationToken cancellationToken)
+    public async Task<ProviderResult> RespondAsync(ChatSession session, TextWriter output, CancellationToken cancellationToken, TerminalUi? terminalUi = null)
     {
         if (!session.Messages.Any(x => x.Role == "system"))
             session.Messages.Insert(0, ChatMessage.System(BuildSystemPrompt(session.AgentInstructions)));
@@ -16,7 +16,6 @@ internal sealed class AgentLoop(OpenAiCompatibleClient provider, ToolRegistry to
         var usage = new UsageStats();
         for (var turn = 0; turn < 12; turn++)
         {
-            output.WriteLine("\u001b[38;2;123;145;174m│ zen\u001b[0m");
             var result = await provider.StreamAsync(session.Model, session.Messages, tools.Definitions,
                 session.Effort, chunk => output.Write(chunk), cancellationToken);
             usage.PromptTokens = Add(usage.PromptTokens, result.Usage.PromptTokens);
@@ -33,8 +32,9 @@ internal sealed class AgentLoop(OpenAiCompatibleClient provider, ToolRegistry to
             sessions.Save(session);
             foreach (var call in result.ToolCalls)
             {
-                output.WriteLine($"\u001b[38;2;123;145;174m│ tool {call.Function.Name}\u001b[0m");
+                terminalUi?.ToolStart(call.Function.Name);
                 var toolResult = await tools.ExecuteAsync(call, cancellationToken);
+                terminalUi?.ToolResult(toolResult);
                 session.Messages.Add(ChatMessage.Tool(call.Id, toolResult));
             }
             sessions.Save(session);
