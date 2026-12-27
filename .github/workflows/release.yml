@@ -62,7 +62,8 @@ jobs:
           if ($null -eq $binary) { throw "Native executable was not published" }
           $process = Start-Process -FilePath $binary.FullName -Wait -PassThru -RedirectStandardOutput windows-smoke.txt -RedirectStandardError windows-smoke-errors.txt
           if ($process.ExitCode -ne 1) { throw "Expected exit 1, got $($process.ExitCode)" }
-          if ((Get-Content windows-smoke.txt -Raw) -notmatch 'Set AI_BASE_URL and AI_API_KEY') { throw "Expected config error" }
+          $output = (Get-Content windows-smoke.txt -Raw) + (Get-Content windows-smoke-errors.txt -Raw)
+          if ($output -notmatch 'Set AI_BASE_URL and AI_API_KEY') { throw "Expected config error. Output: $output" }
       - name: Package Unix
         if: runner.os != 'Windows'
         shell: bash
