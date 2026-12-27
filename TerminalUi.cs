@@ -1,22 +1,55 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace ZenHarness;
 
 internal sealed class TerminalUi
 {
-    private const string Blue = "\u001b[38;2;72;142;224m";
-    private const string Bright = "\u001b[38;2;145;205;255m";
-    private const string Muted = "\u001b[38;2;112;132;160m";
-    private const string Reset = "\u001b[0m";
+    private static string Blue = "\u001b[38;2;72;142;224m";
+    private static string Bright = "\u001b[38;2;145;205;255m";
+    private static string Muted = "\u001b[38;2;112;132;160m";
+    private static string Reset = "\u001b[0m";
     private static readonly string[] Logo = ["██████╗ ███████╗███╗   ██╗", "╚══██╔╝ ██╔════╝████╗  ██║", "  ██╔╝  █████╗  ██╔██╗ ██║", " ██╔╝   ██╔══╝  ██║╚██╗██║", "██████╗ ███████╗██║ ╚████║", "╚═════╝ ╚══════╝╚═╝  ╚═══╝"];
 
     public static void Initialize()
     {
+        ConfigureTerminal();
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         try { Console.Clear(); }
-        catch (IOException) { Console.Write("\u001b[2J\u001b[H"); }
-        catch (ArgumentOutOfRangeException) { Console.Write("\u001b[2J\u001b[H"); }
+        catch (IOException) { if (AnsiEnabled) Console.Write("\u001b[2J\u001b[H"); }
+        catch (ArgumentOutOfRangeException) { if (AnsiEnabled) Console.Write("\u001b[2J\u001b[H"); }
     }
+
+    private static bool AnsiEnabled { get; set; } = true;
+
+    private static void ConfigureTerminal()
+    {
+        AnsiEnabled = !RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || EnableWindowsVirtualTerminal();
+        if (AnsiEnabled) return;
+
+        Blue = Bright = Muted = Reset = string.Empty;
+    }
+
+    private static bool EnableWindowsVirtualTerminal()
+    {
+        const int stdOutputHandle = -11;
+        const uint enableVirtualTerminalProcessing = 0x0004;
+        var handle = GetStdHandle(stdOutputHandle);
+        if (handle == nint.Zero || handle == new nint(-1)) return false;
+        if (!GetConsoleMode(handle, out var mode)) return false;
+        return SetConsoleMode(handle, mode | enableVirtualTerminalProcessing);
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint GetStdHandle(int standardHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetConsoleMode(nint consoleHandle, out uint mode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetConsoleMode(nint consoleHandle, uint mode);
 
     public void Header(ChatSession session, AppConfig config)
     {
