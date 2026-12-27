@@ -80,7 +80,6 @@ jobs:
         run: |
           $binary = Get-ChildItem .\publish -File | Where-Object { $_.Name -match '^Zen-Harness(\.exe)?$' } | Select-Object -First 1
           if ($null -eq $binary) { throw "Native executable was not published" }
-          Copy-Item $binary.FullName publish/Zen-Harness.exe
           Copy-Item $binary.FullName publish/zen.exe
           Copy-Item README.md,LICENSE publish/
           $name = "zen-harness-$env:GITHUB_REF_NAME-win-x64"
