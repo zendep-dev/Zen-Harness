@@ -47,6 +47,26 @@ internal sealed class TerminalUi
 
     public void HeaderNotice(string message) => Console.WriteLine($"{Muted}{message}{Reset}");
 
+    public static void ShowExit(string sessionId)
+    {
+        Initialize();
+        var width = Math.Clamp(GetWidth(), 40, 120);
+        var height = 4;
+        try { height = Math.Max(4, Console.WindowHeight); }
+        catch (IOException) { }
+        catch (ArgumentOutOfRangeException) { }
+        var top = Math.Max(0, (height - 10) / 2);
+        Console.Write(new string('\n', top));
+        foreach (var line in new[] { "██████╗ ███████╗███╗   ██╗", "╚══██╔╝ ██╔════╝████╗  ██║", "  ██╔╝  █████╗  ██╔██╗ ██║", " ██╔╝   ██╔══╝  ██║╚██╗██║", "██████╗ ███████╗██║ ╚████║", "╚═════╝ ╚══════╝╚═╝  ╚═══╝" })
+            Console.WriteLine($"{Blue}{Center(line, width)}{Reset}");
+        Console.WriteLine();
+        Console.WriteLine($"{Muted}{Center("Session saved · " + sessionId, width)}{Reset}");
+        Console.WriteLine();
+        Console.WriteLine($"{Bright}{Center("Continue this chat", width)}{Reset}");
+        Console.WriteLine($"{Blue}{Center($"zen-harness -continue {sessionId}", width)}{Reset}");
+        Console.WriteLine();
+    }
+
     public void Status(ChatSession session, UsageStats usage, TimeSpan elapsed, int? contextLimit = null)
     {
         var rate = usage.CompletionTokens is > 0 && elapsed.TotalSeconds > 0

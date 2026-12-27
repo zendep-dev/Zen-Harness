@@ -17,6 +17,24 @@ internal sealed class OpenAiCompatibleClient(HttpClient http, Uri baseUri)
             .Where(x => !string.IsNullOrWhiteSpace(x)).Cast<string>().ToList();
     }
 
+    public async Task<int?> GetContextLimitAsync(string model)
+    {
+        using var response = await http.GetAsync(BuildEndpoint("models"));
+        if (!response.IsSuccessStatusCode) return null;
+        using var json = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+        if (!json.RootElement.TryGetProperty("data", out var models) || models.ValueKind != JsonValueKind.Array) return null;
+        foreach (var item in models.EnumerateArray())
+        {
+            if (!item.TryGetProperty("id", out var id) || !string.Equals(id.GetString(), model, StringComparison.Ordinal)) continue;
+            foreach (var key in new[] { "context_length", "context_window", "max_model_len", "max_input_tokens" })
+                if (item.TryGetProperty(key, out var value) && value.TryGetInt32(out var limit) && limit > 0) return limit;
+            if (item.TryGetProperty("top_provider", out var provider))
+                foreach (var key in new[] { "context_length", "max_input_tokens" })
+                    if (provider.TryGetProperty(key, out var value) && value.TryGetInt32(out var limit) && limit > 0) return limit;
+        }
+        return await ModelContextCatalog.FindAsync(model, baseUri.Host);
+    }
+
     public async Task<string> CompleteTextAsync(string model, List<ChatMessage> messages)
     {
         var response = await StreamAsync(model, messages, [], "default", _ => { }, CancellationToken.None);
@@ -164,4 +182,57 @@ internal sealed class UsageStats
     public int? PromptTokens { get; set; }
     public int? CompletionTokens { get; set; }
     public int? TotalTokens { get; set; }
+}
+
+internal static class ModelContextCatalog
+{
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(4) };
+    private static readonly Dictionary<string, int> Cache = new(StringComparer.OrdinalIgnoreCase);
+
+    public static async Task<int?> FindAsync(string model, string providerHost)
+    {
+        var provider = ProviderKey(providerHost);
+        if (provider is null) return null;
+        var key = provider + "/" + model;
+        lock (Cache)
+            if (Cache.TryGetValue(key, out var cached)) return cached;
+        try
+        {
+            using var response = await Http.GetAsync("https://models.dev/api.json");
+            if (!response.IsSuccessStatusCode) return null;
+            using var document = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(),
+                new JsonDocumentOptions { MaxDepth = 64 });
+            if (!document.RootElement.TryGetProperty(provider, out var providerEntry) ||
+                !providerEntry.TryGetProperty("models", out var models) ||
+                !models.TryGetProperty(model, out var modelEntry) ||
+                !modelEntry.TryGetProperty("limit", out var limits) ||
+                !limits.TryGetProperty("context", out var context) ||
+                !context.TryGetInt32(out var value) || value <= 0)
+                return null;
+            lock (Cache) Cache[key] = value;
+            return value;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or System.Text.Json.JsonException or TaskCanceledException)
+        {
+            return null;
+        }
+    }
+
+    private static string? ProviderKey(string host)
+    {
+        var normalized = host.ToLowerInvariant();
+        if (normalized.Contains("openai", StringComparison.Ordinal)) return "openai";
+        if (normalized.Contains("openrouter", StringComparison.Ordinal)) return "openrouter";
+        if (normalized.Contains("anthropic", StringComparison.Ordinal) || normalized.Contains("claude", StringComparison.Ordinal)) return "anthropic";
+        if (normalized.Contains("googleapis", StringComparison.Ordinal) || normalized.Contains("generativelanguage", StringComparison.Ordinal)) return "google";
+        if (normalized.Contains("groq", StringComparison.Ordinal)) return "groq";
+        if (normalized.Contains("together", StringComparison.Ordinal)) return "togetherai";
+        if (normalized.Contains("fireworks", StringComparison.Ordinal)) return "fireworks";
+        if (normalized.Contains("deepseek", StringComparison.Ordinal)) return "deepseek";
+        if (normalized.Contains("x.ai", StringComparison.Ordinal) || normalized.Contains("xai", StringComparison.Ordinal)) return "xai";
+        if (normalized.Contains("opencode", StringComparison.Ordinal)) return "opencode";
+        return null;
+    }
+
+    internal static string? ProviderKeyForTests(string host) => ProviderKey(host);
 }

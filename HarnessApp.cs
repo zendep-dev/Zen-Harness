@@ -48,11 +48,12 @@ internal static class HarnessApp
         var agent = new AgentLoop(provider, tools, sessions);
         var ui = new TerminalUi();
         var lastUsage = new UsageStats();
-        var contextLimit = int.TryParse(Environment.GetEnvironmentVariable("AI_CONTEXT_LIMIT"), out var configuredLimit) && configuredLimit > 0
-            ? configuredLimit : (int?)null;
+        int? contextLimit = null;
+        try { contextLimit = await provider.GetContextLimitAsync(session.Model); }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or System.Text.Json.JsonException or TaskCanceledException) { }
+        if (!contextLimit.HasValue && int.TryParse(Environment.GetEnvironmentVariable("AI_CONTEXT_LIMIT"), out var configuredLimit) && configuredLimit > 0)
+            contextLimit = configuredLimit;
         ui.Header(session, config, session.Messages.Sum(x => EstimateTokens(x.Content)), contextLimit);
-        if (!contextLimit.HasValue)
-            ui.HeaderNotice("Set AI_CONTEXT_LIMIT to show the model's context window size.");
         ui.Status(session, lastUsage, TimeSpan.Zero, contextLimit);
 
         while (true)
@@ -61,7 +62,19 @@ internal static class HarnessApp
             var input = Console.ReadLine();
             if (input is null || input.Trim() is "/exit" or "/quit") break;
             if (string.IsNullOrWhiteSpace(input)) continue;
-            if (await HandleCommand(input.Trim(), session, sessions, provider, approvals, config)) continue;
+            var previousModel = session.Model;
+            if (await HandleCommand(input.Trim(), session, sessions, provider, approvals, config))
+            {
+                if (!string.Equals(previousModel, session.Model, StringComparison.Ordinal))
+                {
+                    try { contextLimit = await provider.GetContextLimitAsync(session.Model); }
+                    catch (Exception ex) when (ex is HttpRequestException or IOException or System.Text.Json.JsonException or TaskCanceledException) { contextLimit = null; }
+                    if (!contextLimit.HasValue && int.TryParse(Environment.GetEnvironmentVariable("AI_CONTEXT_LIMIT"), out var fallbackLimit) && fallbackLimit > 0)
+                        contextLimit = fallbackLimit;
+                    ui.Status(session, lastUsage, TimeSpan.Zero, contextLimit);
+                }
+                continue;
+            }
 
             ui.UserMessage(input);
             session.Messages.Add(ChatMessage.User(input));
@@ -82,7 +95,7 @@ internal static class HarnessApp
             sessions.Save(session);
         }
 
-        Console.WriteLine($"\nResume this chat with: zen-harness -continue {session.Id}");
+        TerminalUi.ShowExit(session.Id);
         return 0;
     }
 
