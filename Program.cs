@@ -29,7 +29,7 @@ DrawHeader(model);
 
 while (true)
 {
-    Console.Write("\u001b[38;5;208m❯\u001b[0m ");
+    Console.Write("\u001b[38;2;111;171;235m❯\u001b[0m ");
     var input = Console.ReadLine();
     if (input is null || input.Trim() is "/exit" or "/quit") break;
     if (string.IsNullOrWhiteSpace(input)) continue;
