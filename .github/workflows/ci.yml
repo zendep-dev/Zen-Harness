@@ -44,6 +44,7 @@ jobs:
 
   aot-smoke:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -84,6 +85,6 @@ jobs:
           $env:AI_BASE_URL = $null
           $env:AI_API_KEY = $null
           if (-not (Test-Path .\publish\Zen-Harness.exe)) { throw "Native executable was not published" }
-          cmd /c .\publish\Zen-Harness.exe > windows-smoke.txt 2>&1
-          if ($LASTEXITCODE -ne 1) { throw "Expected exit 1" }
+          $process = Start-Process -FilePath (Resolve-Path .\publish\Zen-Harness.exe) -Wait -PassThru -RedirectStandardOutput windows-smoke.txt -RedirectStandardError windows-smoke-errors.txt
+          if ($process.ExitCode -ne 1) { throw "Expected exit 1, got $($process.ExitCode)" }
           if ((Get-Content windows-smoke.txt -Raw) -notmatch 'Set AI_BASE_URL and AI_API_KEY') { throw "Expected config error" }
